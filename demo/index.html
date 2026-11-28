@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIBERO Spatial · 搬碗评测</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;color:#eaf1ee;background:#111917}
+body{max-width:960px;margin:auto;padding:clamp(20px,5vw,68px) 20px}
+h1{font-size:clamp(1.8rem,5vw,3rem);margin:0 0 .5em}
+header p{max-width:70ch;color:#c7d4ce;line-height:1.65}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:24px;margin:2em 0}
+figure{margin:0}video{display:block;width:100%;aspect-ratio:1;background:#080c0a;border-radius:8px}
+figcaption{line-height:1.6;padding:.8em 0} strong{display:block;color:#bceacc}
+button,a{font:inherit;color:#d6f2e1}button{border:1px solid #789184;border-radius:5px;background:#23332a;padding:.55em 1em;cursor:pointer}
+footer{border-top:1px solid #34443c;padding-top:1em}a{margin-right:1em}
+</style>
+<header>
+<h1>把黑碗从小模碗放到盘子上</h1>
+<p>同一个 30,000 步模型，同一个任务，两个初始状态。LIBERO-Spatial 共 50 回合，成功 49 回合。可将两个视频同时从头播放，也可用各自的进度条逐段比较。</p>
+<button type="button" id="restart">两段从头播放</button>
+</header>
+<main>
+<figure>
+<video controls playsinline muted preload="metadata" poster="media/success.jpg" aria-label="成功回合"><source src="media/success.mp4" type="video/mp4"></video>
+<figcaption><strong>成功 · 初始状态 0</strong>102 步，10.2 秒。目标黑碗被放到了盘子上。</figcaption>
+</figure>
+<figure>
+<video controls playsinline muted preload="metadata" poster="media/failure.jpg" aria-label="失败回合"><source src="media/failure.mp4" type="video/mp4"></video>
+<figcaption><strong>超时 · 初始状态 3</strong>220 步，22 秒。约第 8–11 秒可看到黑碗从盘子上方下降，最终落在盘边，碗心距盘心 4.3 厘米。</figcaption>
+</figure>
+</main>
+<footer><a href="../results/episodes.csv">50 回合明细（CSV）</a><a href="media/success.mp4">打开成功视频</a><a href="media/failure.mp4">打开失败视频</a></footer>
+<script>
+const videos = Array.from(document.querySelectorAll('video'));
+document.querySelector('#restart').addEventListener('click', () => {
+  for (const video of videos) { video.currentTime = 0; video.play().catch(() => video.controls = true); }
+});
+</script>
+</html>

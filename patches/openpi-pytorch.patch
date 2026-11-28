@@ -1,0 +1,220 @@
+diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+index c7ddd2b..8c32355 100644
+--- a/scripts/train_pytorch.py
++++ b/scripts/train_pytorch.py
+@@ -45,6 +45,7 @@ import openpi.models_pytorch.pi0_pytorch
+ import openpi.shared.normalize as _normalize
+ import openpi.training.config as _config
+ import openpi.training.data_loader as _data
++import openpi.training.pytorch_checkpoints as _torch_ckpt
+ 
+ 
+ def init_logging():
+@@ -235,7 +236,7 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
+         optimizer_path = ckpt_dir / "optimizer.pt"
+ 
+         if optimizer_path.exists():
+-            optimizer_state_dict = torch.load(optimizer_path, map_location=device, weights_only=False)
++            optimizer_state_dict = _torch_ckpt.load_optimizer_state(optimizer_path, device=device)
+             logging.info("Loaded optimizer state from pt format")
+         else:
+             raise FileNotFoundError(f"No optimizer checkpoint found at {ckpt_dir}")
+@@ -523,7 +524,7 @@ def train_loop(config: _config.TrainConfig):
+ 
+             # Update LR
+             for pg in optim.param_groups:
+-                pg["lr"] = lr_schedule(global_step)
++                pg["lr"] = float(lr_schedule(global_step))
+ 
+             # Forward pass
+             losses = model(observation, actions)
+diff --git a/src/openpi/models_pytorch/gemma_pytorch.py b/src/openpi/models_pytorch/gemma_pytorch.py
+index ecc597a..748dd45 100644
+--- a/src/openpi/models_pytorch/gemma_pytorch.py
++++ b/src/openpi/models_pytorch/gemma_pytorch.py
+@@ -35,7 +35,7 @@ class PaliGemmaWithExpertModel(nn.Module):
+         vlm_config_hf.text_config.use_adarms = use_adarms[0]
+         vlm_config_hf.text_config.adarms_cond_dim = vlm_config.width if use_adarms[0] else None
+         vlm_config_hf.vision_config.intermediate_size = 4304
+-        vlm_config_hf.vision_config.projection_dim = 2048
++        vlm_config_hf.vision_config.projection_dim = vlm_config.width
+         vlm_config_hf.vision_config.projector_hidden_act = "gelu_fast"
+         vlm_config_hf.vision_config.torch_dtype = "float32"
+ 
+diff --git a/src/openpi/models_pytorch/preprocessing_pytorch.py b/src/openpi/models_pytorch/preprocessing_pytorch.py
+index 33c94a5..b5d4aac 100644
+--- a/src/openpi/models_pytorch/preprocessing_pytorch.py
++++ b/src/openpi/models_pytorch/preprocessing_pytorch.py
+@@ -141,11 +141,8 @@ def preprocess_observation_pytorch(
+             # Back to [-1, 1]
+             image = image * 2.0 - 1.0
+ 
+-        # Convert back to [B, C, H, W] format if it was originally channels-first
+-        if is_channels_first:
+-            image = image.permute(0, 3, 1, 2)  # [B, H, W, C] -> [B, C, H, W]
+-
+-        out_images[key] = image
++        # SigLIP's patch convolution expects NCHW for either input layout.
++        out_images[key] = image.permute(0, 3, 1, 2)
+ 
+     # obtain mask
+     out_masks = {}
+diff --git a/src/openpi/shared/image_tools.py b/src/openpi/shared/image_tools.py
+index 8cde353..3c44eaa 100644
+--- a/src/openpi/shared/image_tools.py
++++ b/src/openpi/shared/image_tools.py
+@@ -71,18 +71,14 @@ def resize_with_pad_torch(
+         Resized and padded tensor with same shape format as input
+     """
+     # Check if input is in channels-last format [*b, h, w, c] or channels-first [*b, c, h, w]
+-    if images.shape[-1] <= 4:  # Assume channels-last format
+-        channels_last = True
+-        # Convert to channels-first for torch operations
+-        if images.dim() == 3:
+-            images = images.unsqueeze(0)  # Add batch dimension
++    channels_last = images.shape[-1] <= 4
++    unbatched = images.dim() == 3
++    if unbatched:
++        images = images.unsqueeze(0)
++    if channels_last:
+         images = images.permute(0, 3, 1, 2)  # [b, h, w, c] -> [b, c, h, w]
+-    else:
+-        channels_last = False
+-        if images.dim() == 3:
+-            images = images.unsqueeze(0)  # Add batch dimension
+ 
+-    batch_size, channels, cur_height, cur_width = images.shape
++    cur_height, cur_width = images.shape[-2:]
+ 
+     # Calculate resize ratio
+     ratio = max(cur_width / width, cur_height / height)
+@@ -120,7 +116,4 @@ def resize_with_pad_torch(
+     # Convert back to original format if needed
+     if channels_last:
+         padded_images = padded_images.permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
+-        if batch_size == 1 and images.shape[0] == 1:
+-            padded_images = padded_images.squeeze(0)  # Remove batch dimension if it was added
+-
+-    return padded_images
++    return padded_images.squeeze(0) if unbatched else padded_images
+diff --git a/scripts/verify_pytorch_checkpoint.py b/scripts/verify_pytorch_checkpoint.py
+new file mode 100644
+index 0000000..3f1397b
+--- /dev/null
++++ b/scripts/verify_pytorch_checkpoint.py
+@@ -0,0 +1,49 @@
++"""Restore a trusted OpenPI training run on CPU, without editing the checkpoint."""
++import argparse
++import dataclasses
++import math
++from pathlib import Path
++
++import safetensors.torch
++import torch
++
++from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
++from openpi.training import config as train_config
++from openpi.training.pytorch_checkpoints import load_optimizer_state
++
++
++def verify(config_name: str, directory: Path, expected_step: int):
++    # Training metadata contains the pickled config. Read only from our own run.
++    metadata = torch.load(directory / "metadata.pt", map_location="cpu", weights_only=False)
++    if metadata["global_step"] != expected_step or metadata["config"]["name"] != config_name:
++        raise ValueError("Checkpoint step or training configuration mismatch")
++    cfg = train_config.get_config(config_name)
++    model_config = dataclasses.replace(cfg.model, dtype=cfg.pytorch_training_precision, pytorch_compile_mode=None)
++    model = PI0Pytorch(model_config)
++    safetensors.torch.load_model(model, directory / "model.safetensors", strict=True, device="cpu")
++    print(f"Restored model weights for {config_name} at step {expected_step}", flush=True)
++    optimizer = torch.optim.AdamW(model.parameters())
++    optimizer.load_state_dict(load_optimizer_state(directory / "optimizer.pt", mmap=True))
++    if not optimizer.state or any(not math.isfinite(group["lr"]) for group in optimizer.param_groups):
++        raise ValueError("Empty AdamW state or non-finite learning rate")
++    for param, state in optimizer.state.items():
++        if state["step"].item() != expected_step:
++            raise ValueError("Unexpected AdamW step")
++        for field in ("exp_avg", "exp_avg_sq"):
++            value = state[field]
++            if value.shape != param.shape:
++                raise ValueError(f"AdamW {field} shape mismatch for {tuple(param.shape)}")
++            for chunk in value.reshape(-1).split(1 << 21):
++                if not torch.isfinite(chunk).all().item():
++                    raise ValueError(f"Non-finite AdamW {field}")
++    print(f"RESTORE_OK config={config_name} step={expected_step} adamw_states={len(optimizer.state)} "
++          f"lr={optimizer.param_groups[0]['lr']:.9g} path={directory}", flush=True)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("config")
++    parser.add_argument("directory", type=Path)
++    parser.add_argument("--step", type=int, required=True)
++    args = parser.parse_args()
++    verify(args.config, args.directory, args.step)
+diff --git a/src/openpi/training/pytorch_checkpoints.py b/src/openpi/training/pytorch_checkpoints.py
+new file mode 100644
+index 0000000..ca2b2f1
+--- /dev/null
++++ b/src/openpi/training/pytorch_checkpoints.py
+@@ -0,0 +1,18 @@
++from pathlib import Path
++
++import numpy as np
++import torch
++
++
++def load_optimizer_state(path: Path, device="cpu", *, mmap=False):
++    """Read AdamW state, including the float64 LR saved by the old cosine schedule."""
++    # NumPy 1.x pickled the LR using this scalar constructor and dtype.
++    from numpy.core.multiarray import scalar
++
++    legacy_types = [(scalar, "numpy.core.multiarray.scalar"), np.dtype, type(np.dtype("float64"))]
++    with torch.serialization.safe_globals(legacy_types):
++        state = torch.load(path, map_location=device, weights_only=True, mmap=mmap)
++    for group in state["param_groups"]:
++        if isinstance(group["lr"], np.floating):
++            group["lr"] = float(group["lr"])
++    return state
+diff --git a/src/openpi/training/pytorch_checkpoints_test.py b/src/openpi/training/pytorch_checkpoints_test.py
+new file mode 100644
+index 0000000..71f55ba
+--- /dev/null
++++ b/src/openpi/training/pytorch_checkpoints_test.py
+@@ -0,0 +1,36 @@
++import copy
++
++import numpy as np
++import torch
++
++from openpi.training import pytorch_checkpoints
++
++
++def test_resume_adamw_with_legacy_numpy_lr(tmp_path):
++    model = torch.nn.Linear(2, 1)
++    opt = torch.optim.AdamW(model.parameters())
++    opt.param_groups[0]["lr"] = np.float64(0.001)
++    batch = torch.tensor([[1.0, 2.0]])
++
++    def step(net, optimizer):
++        optimizer.zero_grad()
++        net(batch).square().sum().backward()
++        optimizer.step()
++
++    step(model, opt)
++    path = tmp_path / "optimizer.pt"
++    torch.save(opt.state_dict(), path)
++    resumed = copy.deepcopy(model)
++    restored = torch.optim.AdamW(resumed.parameters())
++    restored.load_state_dict(pytorch_checkpoints.load_optimizer_state(path, mmap=True))
++
++    step(model, opt)
++    step(resumed, restored)
++    for original, actual in zip(model.parameters(), resumed.parameters(), strict=True):
++        torch.testing.assert_close(original, actual, rtol=0, atol=0)
++        for key in ("step", "exp_avg", "exp_avg_sq"):
++            torch.testing.assert_close(opt.state[original][key], restored.state[actual][key], rtol=0, atol=0)
++
++    path = tmp_path / "resumed.pt"
++    torch.save(restored.state_dict(), path)
++    assert type(torch.load(path, weights_only=True)["param_groups"][0]["lr"]) is float

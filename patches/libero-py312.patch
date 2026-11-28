@@ -1,0 +1,39 @@
+--- a/libero/libero/envs/utils.py
++++ b/libero/libero/envs/utils.py
+@@ -1,4 +1,4 @@
+-import collections
++import collections.abc
+ import numpy as np
+ import os
+ import robosuite
+@@ -102,7 +102,7 @@
+         """
+         if self.rotation is None:
+             rot_angle = np.random.uniform(high=2 * np.pi, low=0)
+-        elif isinstance(self.rotation, collections.Iterable):
++        elif isinstance(self.rotation, collections.abc.Iterable):
+             rot_angle = np.random.uniform(
+                 high=max(self.rotation), low=min(self.rotation)
+             )
+--- a/libero/libero/benchmark/__init__.py
++++ b/libero/libero/benchmark/__init__.py
+@@ -2,6 +2,8 @@
+ import os
+ import glob
+ import random
++import codecs
++import numpy as np
+ import torch
+ 
+ from typing import List, NamedTuple, Type
+@@ -161,7 +163,9 @@
+             self.tasks[i].problem_folder,
+             self.tasks[i].init_states_file,
+         )
+-        init_states = torch.load(init_states_path)
++        with torch.serialization.safe_globals([np.core.multiarray._reconstruct, np.ndarray,
++                                              np.dtype, type(np.dtype("float64")), codecs.encode]):
++            init_states = torch.load(init_states_path, map_location="cpu", weights_only=True)
+         return init_states
+ 
+     def set_task_embs(self, task_embs):
